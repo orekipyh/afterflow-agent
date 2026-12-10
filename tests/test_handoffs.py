@@ -248,6 +248,57 @@ def test_handoff_route_returns_not_found_for_unknown_ticket(
     }
 
 
+def test_internal_handoff_demo_route_returns_only_target_ticket_safe_fields(
+    handoff_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    # 做什么：为两张工单创建投诉待办后，只查询其中一张的本地演示待办。
+    # 为什么：演示脚本需要读取人工待办，但不能借此访问其他工单或敏感配置。
+    # 结果：接口只返回目标工单的最小展示字段，待办按创建顺序输出。
+    client, _ = handoff_client
+    target_ticket_id = _create_ticket(client)
+    other_ticket_id = _create_ticket(client)
+    client.post(
+        "/api/v1/handoffs",
+        json={"ticket_id": target_ticket_id, "message": "我要投诉，你们欺骗消费者"},
+    )
+    client.post(
+        "/api/v1/handoffs",
+        json={"ticket_id": other_ticket_id, "message": "我要投诉"},
+    )
+
+    response = client.get(f"/internal/tickets/{target_ticket_id}/handoffs")
+
+    assert response.status_code == 200
+    assert response.json()["ticket_id"] == target_ticket_id
+    assert response.json()["handoffs"] == [
+        {
+            "id": 1,
+            "reason_code": "COMPLAINT_RISK",
+            "reason_detail": "消息包含投诉风险词：欺骗消费者",
+            "priority": "HIGH",
+            "status": "PENDING",
+            "created_at": response.json()["handoffs"][0]["created_at"],
+        }
+    ]
+    assert set(response.json()["handoffs"][0]) == {
+        "id", "reason_code", "reason_detail", "priority", "status", "created_at"
+    }
+
+
+def test_internal_handoff_demo_route_returns_ticket_not_found(
+    handoff_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    # 做什么：查询不存在工单的本地演示待办。
+    # 为什么：空待办与未知工单含义不同，脚本需要得到统一的 404 才能明确提示。
+    # 结果：不存在的工单不会返回误导性的空列表，而是 ticket_not_found。
+    client, _ = handoff_client
+
+    response = client.get("/internal/tickets/999/handoffs")
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "ticket_not_found"
+
+
 @pytest.mark.parametrize("current_status", ["RESOLVED", "CLOSED"])
 def test_handoff_route_rejects_terminal_ticket(
     handoff_client: tuple[TestClient, sessionmaker[Session]],

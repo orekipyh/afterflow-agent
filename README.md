@@ -1,102 +1,101 @@
 # AfterFlow Agent
 
-## 项目简介
+AfterFlow Agent 是面向电商售后的受控 Agent 工单平台。低风险的订单、物流和政策咨询可自动处理；退款、投诉和自动化失败会安全转人工；全过程保留可回放审计记录。
 
-AfterFlow Agent 是面向中小型电商售后团队的工单智能处置平台后端项目。平台的目标是将售后咨询转化为可追踪的工单，并在受控范围内自动处理低风险问题，将退款、投诉、信息不足等高风险或不确定场景转交人工审核。
+项目退款是本地数据库中的模拟退款，不连接微信、支付宝、银行卡或其他真实支付系统。
 
-当前仓库已提供 FastAPI 服务、统一请求日志与错误响应、本地 Docker 开发环境，以及 MySQL 数据库迁移基础设施。订单、工单、退款和 Agent 业务能力仍处于后续开发范围。
+## 核心能力
 
-## 功能
+- 模拟订单与脱敏查询、物流轨迹和确定性售后政策检索。
+- 工单创建、消息追加、状态机和 Vite 用户端。
+- 投诉风险、退款申请和自动化失败安全转人工。
+- 人工审核后的模拟退款闭环。
+- ToolGateway 白名单、结构化 AgentDecision、FakeAgent 与可选 OpenAI 兼容 LLM。
+- 审计追踪、创建工单幂等控制、有限重试与安全降级。
 
-- 提供 `GET /health` 健康检查接口，验证 API 进程可访问。
-- 为 HTTP 请求生成或沿用 `X-Request-ID`，并写入统一日志与响应头。
-- 使用统一 JSON 结构返回 API 错误，便于客户端处理与问题追踪。
-- 通过 Docker Compose 启动 API、MySQL 8 和 Redis 7。
-- 使用命名卷持久化 MySQL 与 Redis 数据。
-- 使用 Alembic 管理数据库迁移；当前首个迁移创建最小验证表 `schema_version`。
-- API 启动前自动执行 `alembic upgrade head`，重复执行迁移不会重复建表。
+## 技术栈
 
-## 业务场景
+FastAPI、SQLAlchemy Core、Alembic、MySQL、Redis、LangGraph、Pydantic、Docker Compose、React、Vite、TypeScript 与 pytest。Redis 已在 Compose 中提供，但当前未承担核心业务缓存或队列流程。
 
-项目规划支持以下电商售后场景：
+## 系统架构
 
-- 订单查询：查询订单状态、商品、支付和收货信息，并对敏感字段脱敏。
-- 物流查询：返回物流状态、最近轨迹和异常提示。
-- 售后政策问答：回答退款时限、退货条件和运费规则等问题。
-- 退款申请：收集必要信息后创建待审核申请，不直接执行退款。
-- 转人工：将投诉、退款、物流异常、信息不足或无法可靠判断的请求转给客服处理。
+详见 [docs/architecture.md](docs/architecture.md)。用户前端调用 FastAPI；工作流先分诊，再由 Agent 申请 ToolGateway 白名单工具，最后通过 Service 层访问业务数据。高风险场景不会交由 Agent 直接处理。
 
-上述业务场景是项目目标，当前版本尚未实现对应的业务表、接口、Agent 调用或异步任务。
+## 前置条件
 
-## 启动方式
+- Git、Docker Desktop，且 Docker Engine 已启动。
+- Python 3.12 或更高版本。
+- Node.js LTS 与 npm，用于运行 Vite 前端。
+- Docker 第一次拉取镜像需要网络；已有镜像时可不加 `--build` 日常启动。
 
-### 前置条件
-
-- Docker Desktop 已启动。
-- PowerShell 可执行项目中的启动脚本。
-- 本地存在 `.env` 文件；首次使用可从 `.env.example` 创建：
+## 快速启动后端
 
 ```powershell
+Set-Location D:\CODE_PROJECT\afterflow-agent
 Copy-Item .env.example .env
+docker compose up --build -d
+docker compose ps
+Invoke-RestMethod http://127.0.0.1:18001/health
 ```
 
-### 日常启动
+API 地址为 `http://127.0.0.1:18001`。首次启动会执行 Alembic 迁移，并初始化演示订单 `202511150001`、物流轨迹和本地政策数据。
 
-在项目根目录执行：
+## 快速启动前端
 
 ```powershell
-.\scripts\start.ps1
+Set-Location D:\CODE_PROJECT\afterflow-agent\frontend
+npm ci
+$env:VITE_API_PROXY_TARGET = "http://127.0.0.1:18001"
+npm run dev
 ```
 
-脚本会启动 Docker Desktop（如尚未运行），然后复用本地镜像启动 API、MySQL 和 Redis。命令会附加显示容器日志；按 `Ctrl+C` 会停止前台 Compose 服务。
+用户前端地址：`http://127.0.0.1:5173/`。Swagger 仅用于 API 调试：`http://127.0.0.1:18001/docs`。
 
-**前端地址**
+## 配置说明
 
-http://127.0.0.1:5173/
+`.env` 不提交 Git。推荐本地演示使用 `AGENT_PROVIDER=fake`。真实模型需要设置 `LLM_BASE_URL`、`LLM_API_KEY` 与 `LLM_MODEL`；`REVIEWER_API_TOKEN` 仅供本地人工审批接口校验，不能提交或输出。
 
-### 重新构建镜像
+## 演示流程
 
-修改 `Dockerfile`、`pyproject.toml`、`app` 或 `alembic` 后执行：
+所有演示都会创建新工单，数据保留在本地 Docker 命名卷中。
 
 ```powershell
-.\scripts\start.ps1 -Build
+.\scripts\smoke.ps1
+.\scripts\demo-logistics.ps1
+.\scripts\demo-refund.ps1
+.\scripts\demo-complaint.ps1
 ```
 
-也可以直接使用 Compose：
+- 物流演示自动查询 `get_logistics` 并解决工单。
+- 退款演示创建待审核申请，再由本地人工 Token 审批并完成模拟退款。
+- 投诉演示直接转人工，展示 `COMPLAINT_RISK`、`HIGH` 待办与 HANDOFF 审计。
+
+四个脚本均支持 `-ApiBaseUrl http://127.0.0.1:18001`。
+
+## 自动化测试与离线评测
 
 ```powershell
-docker compose up --build
-```
-
-### 验证服务
-
-服务启动后执行：
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health
-docker compose exec api alembic upgrade head
-```
-
-健康检查应返回：
-
-```json
-{"status": "ok"}
-```
-
-## 离线评测
-
-离线评测会量化当前工单路由、工具选择、自动解决和安全转人工的实际效果。默认使用 FakeAgent、临时 SQLite 和本地种子数据，不需要 Docker 或模型密钥：
-
-```powershell
+.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe scripts\run_evaluation.py --provider fake
 ```
 
-需要验证真实模型时，先在 `.env` 配置 `AGENT_PROVIDER=llm`、`LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`，再运行：
+离线评测报告位于 `artifacts/evaluation-report.json`，指标来自真实运行结果。意图准确率衡量问题识别；工具选择准确率衡量工具选择；自动解决率衡量低风险处理；转人工准确率衡量风险保护；整体通过率要求样本所有预期同时满足。FakeAgent 分数不等于真实 LLM 分数，当前退款自动处置缺口也会如实显示。
 
-```powershell
-.\.venv\Scripts\python.exe scripts\run_evaluation.py --provider llm
-```
+## 项目结构
 
-报告写入本机 `artifacts/evaluation-report.json`，不会提交 Git。报告包含五项核心指标：意图准确率表示系统是否识别出正确问题类型；工具选择准确率表示是否选择预期工具；自动解决率表示本应自动解决的咨询是否真正解决；转人工准确率表示风险或失败场景是否正确转人工；整体通过率表示样本所有预期是否同时满足。
+- `app/`：API、业务服务、工作流、安全边界与审计。
+- `alembic/`：数据库迁移及演示种子数据。
+- `frontend/`：React/Vite 用户端。
+- `scripts/`：启动、演示、冒烟和评测脚本。
+- `evaluation/`：离线评测样本与说明。
+- `tests/`：后端自动化测试。
+- `docs/`：架构文档。
 
-报告来自真实执行结果，不会硬编码分数。FakeAgent 的分数不代表真实 LLM 分数；退款等当前能力边界或缺口也会如实反映在结果中。
+## 常见问题
+
+- 找不到 Docker 命令：重新打开 PowerShell，确认 Docker Desktop CLI 已加入 PATH。
+- Docker Engine 未启动：启动 Docker Desktop，等待 Engine Running。
+- 端口 18001、3307、6379 或 5173 被占用：用 `docker compose ps` 或 `netstat` 排查。
+- `npm ci` 报 EPERM：停止 `npm run dev` 的 Node 进程，并关闭占用 `node_modules` 的编辑器或资源管理器窗口后重试。
+- Docker Hub 拉取失败：检查网络或代理；已有镜像时使用 `docker compose up -d`。
+- 真实模型不可用：使用 `AGENT_PROVIDER=fake` 完成离线演示。

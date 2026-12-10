@@ -17,6 +17,7 @@ from app.orders import router as orders_router
 from app.policies import public_router as public_policies_router
 from app.policies import router as policies_router
 from app.refunds import router as refunds_router
+from app.triage import internal_router as handoffs_demo_router
 from app.triage import router as handoffs_router
 from app.tickets import router as tickets_router
 
@@ -80,6 +81,7 @@ app.include_router(public_policies_router)
 # 为什么：售后消息必须通过 TriageService 和 HandoffService 处理，不能由路由直接判断风险或写数据库。
 # 结果：POST /api/v1/handoffs 返回统一分诊结果，并在必要时创建高优先级人工待办。
 app.include_router(handoffs_router)
+app.include_router(handoffs_demo_router)
 
 # 做什么：注册退款申请与人工审批路由到全局 FastAPI 应用。
 # 为什么：退款闭环需要复用统一异常、请求 ID 和审核 Token 保护，不能单独创建应用实例。

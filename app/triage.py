@@ -12,6 +12,7 @@ from app.models import handoffs, tickets
 from app.ticket_status import transition_ticket_status
 
 router = APIRouter(prefix="/api/v1/handoffs", tags=["handoffs"])
+internal_router = APIRouter(prefix="/internal/tickets", tags=["internal-demo"])
 
 Action = Literal["HANDOFF", "ASK_CLARIFICATION", "PROCESS"]
 Priority = Literal["LOW", "NORMAL", "HIGH"]
@@ -87,6 +88,24 @@ class HandoffResponse(BaseModel):
     ticket_status: str
 
 
+class HandoffDemoItem(BaseModel):
+    """定义本地演示可读取的人工待办最小字段。"""
+
+    id: int
+    reason_code: str
+    reason_detail: str
+    priority: Priority
+    status: str
+    created_at: str
+
+
+class TicketHandoffsDemoResponse(BaseModel):
+    """定义指定工单的本地演示待办列表。"""
+
+    ticket_id: int
+    handoffs: list[HandoffDemoItem]
+
+
 class TriageService:
     """根据有限、确定性的售后风险规则产生分诊决定。
 
@@ -149,6 +168,15 @@ def _contains_order_number(message: str) -> bool:
     return False
 
 
+def _format_utc_datetime(value: datetime) -> str:
+    # 做什么：将待办创建时间标准化为带 Z 后缀的 UTC ISO 8601 字符串。
+    # 为什么：SQLite 与 MySQL 返回的时区信息不同，演示脚本需要稳定显示同一种时间格式。
+    # 结果：本地待办查询始终返回可直接显示的 UTC 时间，不暴露数据库方言差异。
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 class HandoffService:
     """在单个显式事务内执行分诊后的工单和人工待办操作。
 
@@ -163,6 +191,34 @@ class HandoffService:
         # 结果：HandoffService 可在同一 Session 内协调状态机和待办操作。
         self._session = session
         self._triage_service = triage_service or TriageService()
+
+    def get_ticket_handoffs_for_demo(self, ticket_id: int) -> TicketHandoffsDemoResponse:
+        # 做什么：读取指定工单供本地演示展示的最小人工待办字段。
+        # 为什么：演示脚本需要证明投诉已安全转人工，但不应直接访问数据库或返回无关数据。
+        # 结果：存在工单只返回自身有序待办；不存在工单返回统一 ticket_not_found。
+        if self._session.execute(
+            select(tickets.c.id).where(tickets.c.id == ticket_id)
+        ).scalar_one_or_none() is None:
+            raise AppError("ticket_not_found", "Ticket not found", 404)
+        rows = self._session.execute(
+            select(handoffs)
+            .where(handoffs.c.ticket_id == ticket_id)
+            .order_by(handoffs.c.created_at, handoffs.c.id)
+        ).mappings().all()
+        return TicketHandoffsDemoResponse(
+            ticket_id=ticket_id,
+            handoffs=[
+                HandoffDemoItem(
+                    id=int(row["id"]),
+                    reason_code=str(row["reason_code"]),
+                    reason_detail=str(row["reason_detail"]),
+                    priority=str(row["priority"]),
+                    status=str(row["status"]),
+                    created_at=_format_utc_datetime(row["created_at"]),
+                )
+                for row in rows
+            ],
+        )
 
     def submit(self, request: HandoffRequest) -> HandoffResponse:
         # 做什么：在显式事务中为一条用户消息完成分诊、状态处理和可选人工待办创建。
@@ -272,3 +328,14 @@ def submit_handoff(
     # 为什么：路由只负责 HTTP 输入输出，关键词、状态机和数据库待办逻辑不能散落在路由中。
     # 结果：客户端获得统一分诊响应，服务在同一事务中保持工单和待办的一致性。
     return HandoffService(session).submit(request)
+
+
+@internal_router.get("/{ticket_id}/handoffs", response_model=TicketHandoffsDemoResponse)
+def get_ticket_handoffs_for_demo(
+    ticket_id: int,
+    session: Session = Depends(get_database_session),
+) -> TicketHandoffsDemoResponse:
+    # 做什么：提供仅供本地演示脚本读取的工单人工待办接口。
+    # 为什么：脚本不能直接查询数据库，且只需展示转人工原因、优先级和待办状态。
+    # 结果：调用方获得最小、安全的待办列表；路由不返回任何配置、Token 或工单消息。
+    return HandoffService(session).get_ticket_handoffs_for_demo(ticket_id)
