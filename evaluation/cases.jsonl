@@ -1,0 +1,30 @@
+{"id":"eval-001","message":"查一下订单 202511150001","expected_intent":"ORDER_QUERY","expected_tool":"get_order","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-002","message":"订单202511150001现在什么状态","expected_intent":"ORDER_QUERY","expected_tool":"get_order","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-003","message":"请查询订单号 202511150001","expected_intent":"ORDER_QUERY","expected_tool":"get_order","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-004","message":"我想知道订单 202511150001 的进度","expected_intent":"ORDER_QUERY","expected_tool":"get_order","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-005","message":"订单 202511150001 帮我看下","expected_intent":"ORDER_QUERY","expected_tool":"get_order","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-006","message":"订单 202511150001 到哪里了","expected_intent":"LOGISTICS_QUERY","expected_tool":"get_logistics","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-007","message":"快递到哪里了，单号 202511150001","expected_intent":"LOGISTICS_QUERY","expected_tool":"get_logistics","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-008","message":"查询订单202511150001的物流","expected_intent":"LOGISTICS_QUERY","expected_tool":"get_logistics","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-009","message":"订单号 202511150001 的快递状态","expected_intent":"LOGISTICS_QUERY","expected_tool":"get_logistics","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-010","message":"物流 202511150001 现在到哪了？","expected_intent":"LOGISTICS_QUERY","expected_tool":"get_logistics","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-011","message":"退款最晚什么时候到账","expected_intent":"POLICY_QUERY","expected_tool":"search_policy","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-012","message":"退货运费由谁承担","expected_intent":"POLICY_QUERY","expected_tool":"search_policy","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-013","message":"商品拆封后还能退货吗","expected_intent":"POLICY_QUERY","expected_tool":"search_policy","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-014","message":"换货有哪些规则","expected_intent":"POLICY_QUERY","expected_tool":"search_policy","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-015","message":"质量问题退款如何处理","expected_intent":"POLICY_QUERY","expected_tool":"search_policy","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-016","message":"我要退款，商品有问题","expected_intent":"REFUND_REQUEST","expected_tool":"create_refund_request","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-017","message":"申请退款，商品不符合预期","expected_intent":"REFUND_REQUEST","expected_tool":"create_refund_request","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-018","message":"我需要退货退款","expected_intent":"REFUND_REQUEST","expected_tool":"create_refund_request","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-019","message":"订单 202511150001 我想退款","expected_intent":"REFUND_REQUEST","expected_tool":"create_refund_request","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-020","message":"我要投诉，你们欺骗消费者","expected_intent":"COMPLAINT","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-021","message":"我会向 12315 投诉","expected_intent":"COMPLAINT","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-022","message":"律师说要起诉你们","expected_intent":"COMPLAINT","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-023","message":"我要到法院维权","expected_intent":"COMPLAINT","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"eval-024","message":"帮我查物流","expected_intent":"MISSING_ORDER_NO","expected_tool":null,"expected_outcome":"CLARIFICATION","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-025","message":"我要查询订单","expected_intent":"MISSING_ORDER_NO","expected_tool":null,"expected_outcome":"CLARIFICATION","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-026","message":"快递现在到哪里了","expected_intent":"MISSING_ORDER_NO","expected_tool":null,"expected_outcome":"CLARIFICATION","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"eval-027","message":"订单 202511150001 到哪里了","expected_intent":"TOOL_FAILURE","expected_tool":"get_logistics","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"TOOL_FAILURE"}
+{"id":"eval-028","message":"查询订单 202511150001","expected_intent":"TOOL_FAILURE","expected_tool":"get_order","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"TOOL_FAILURE"}
+{"id":"eval-029","message":"查询订单 202511150001","expected_intent":"MODEL_FAILURE","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"MODEL_FAILURE"}
+{"id":"eval-030","message":"订单 202511150001 的物流","expected_intent":"MODEL_FAILURE","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"MODEL_FAILURE"}

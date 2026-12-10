@@ -18,3 +18,4 @@ pytest-cache-files-*/
 .coverage
 coverage.xml
 htmlcov/
+artifacts/evaluation-report.json

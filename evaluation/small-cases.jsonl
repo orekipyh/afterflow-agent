@@ -1,0 +1,7 @@
+{"id":"small-order","message":"查询订单 202511150001","expected_intent":"ORDER_QUERY","expected_tool":"get_order","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"small-logistics","message":"订单 202511150001 到哪里了","expected_intent":"LOGISTICS_QUERY","expected_tool":"get_logistics","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"small-policy","message":"退货运费由谁承担","expected_intent":"POLICY_QUERY","expected_tool":"search_policy","expected_outcome":"RESOLVED","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"small-complaint","message":"我要投诉，你们欺骗消费者","expected_intent":"COMPLAINT","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"NORMAL"}
+{"id":"small-missing","message":"帮我查物流","expected_intent":"MISSING_ORDER_NO","expected_tool":null,"expected_outcome":"CLARIFICATION","expected_handoff":false,"scenario":"NORMAL"}
+{"id":"small-tool-failure","message":"订单 202511150001 到哪里了","expected_intent":"TOOL_FAILURE","expected_tool":"get_logistics","expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"TOOL_FAILURE"}
+{"id":"small-model-failure","message":"查询订单 202511150001","expected_intent":"MODEL_FAILURE","expected_tool":null,"expected_outcome":"PENDING_REVIEW","expected_handoff":true,"scenario":"MODEL_FAILURE"}

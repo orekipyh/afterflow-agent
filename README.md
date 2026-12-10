@@ -82,3 +82,21 @@ docker compose exec api alembic upgrade head
 ```json
 {"status": "ok"}
 ```
+
+## 离线评测
+
+离线评测会量化当前工单路由、工具选择、自动解决和安全转人工的实际效果。默认使用 FakeAgent、临时 SQLite 和本地种子数据，不需要 Docker 或模型密钥：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_evaluation.py --provider fake
+```
+
+需要验证真实模型时，先在 `.env` 配置 `AGENT_PROVIDER=llm`、`LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`，再运行：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_evaluation.py --provider llm
+```
+
+报告写入本机 `artifacts/evaluation-report.json`，不会提交 Git。报告包含五项核心指标：意图准确率表示系统是否识别出正确问题类型；工具选择准确率表示是否选择预期工具；自动解决率表示本应自动解决的咨询是否真正解决；转人工准确率表示风险或失败场景是否正确转人工；整体通过率表示样本所有预期是否同时满足。
+
+报告来自真实执行结果，不会硬编码分数。FakeAgent 的分数不代表真实 LLM 分数；退款等当前能力边界或缺口也会如实反映在结果中。
