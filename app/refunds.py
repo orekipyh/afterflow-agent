@@ -1,4 +1,5 @@
 import hmac
+import time
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
@@ -8,6 +9,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
+from app.audit import AuditService, safe_json_summary
 from app.database import get_database_session
 from app.errors import AppError
 from app.models import refund_requests, ticket_messages, tickets
@@ -111,16 +113,35 @@ class RefundService:
         ticket_id: int,
         request: CreateRefundRequest,
     ) -> tuple[RefundRequestResponse, bool]:
+        # 做什么：执行退款申请核心事务，并在业务异常回滚后补记安全失败审计。
+        # 为什么：核心事务回滚会同时撤销其中的 RUNNING 审计行，失败事实需在独立事务中保留。
+        # 结果：成功路径保持原子性；失败路径只记录错误码，绝不保存退款理由原文。
+        try:
+            return self._create_refund_request(ticket_id, request)
+        except AppError as error:
+            self._record_failed_run(ticket_id, "N12_REFUND_CREATE", error.code)
+            raise
+
+    def _create_refund_request(
+        self,
+        ticket_id: int,
+        request: CreateRefundRequest,
+    ) -> tuple[RefundRequestResponse, bool]:
         # 做什么：创建待审核退款申请，或在已有未结束申请时返回现有申请。
         # 为什么：重复提交不能增加审核任务、重复写助手消息或重复改变工单状态。
         # 结果：新申请返回 created=True 并进入 PENDING_REVIEW；重复申请返回 created=False。
         created_at = datetime.now(timezone.utc)
+        started_at = time.perf_counter()
         with self._session.begin():
             ticket = self._session.execute(
                 select(tickets).where(tickets.c.id == ticket_id).with_for_update()
             ).mappings().one_or_none()
             if ticket is None:
                 raise AppError("ticket_not_found", "Ticket not found", 404)
+            audit_run_id = AuditService(self._session).start_run(
+                ticket_id,
+                "N12_REFUND_CREATE",
+            )
 
             # 做什么：通过订单服务确认申请订单真实存在。
             # 为什么：退款申请不能引用随意拼出的订单号，且复用既有订单查询语义。
@@ -133,6 +154,21 @@ class RefundService:
                 .with_for_update()
             ).mappings().one_or_none()
             if existing is not None:
+                # 做什么：完成重复提交对应的审计记录，而不新建退款、消息或人工待办。
+                # 为什么：重复请求同样需要可回放，但运行不能永远停留在 RUNNING 状态。
+                # 结果：trace 记录复用既有申请的 HANDOFF 结果，业务副作用保持不变。
+                AuditService(self._session).finish_run(
+                    audit_run_id,
+                    "HANDOFF",
+                    "HANDOFF",
+                    "create_refund_request",
+                    "已复用待审核退款申请",
+                    safe_json_summary(
+                        {"refund_request_id": int(existing["id"]), "status": "PENDING_REVIEW"}
+                    ),
+                    "PENDING_REVIEW",
+                    max(0, round((time.perf_counter() - started_at) * 1000)),
+                )
                 return self._to_response(existing), False
 
             if ticket["status"] not in {"OPEN", "PROCESSING"}:
@@ -152,6 +188,21 @@ class RefundService:
                 )
             )
             refund_request_id = result.inserted_primary_key[0]
+            # 做什么：为首次创建的退款申请保存 create_refund_request 工具执行证据。
+            # 为什么：运行级 HANDOFF 摘要不足以证明实际创建动作，且退款理由原文不能进入审计。
+            # 结果：同一 agent_run 关联一条仅含订单号、原因已提供标记和申请结果的安全 tool_calls 记录。
+            AuditService(self._session).record_tool_call(
+                audit_run_id,
+                "create_refund_request",
+                safe_json_summary(
+                    {"order_no": request.order_no, "reason_provided": True}
+                ),
+                safe_json_summary(
+                    {"refund_request_id": int(refund_request_id), "status": "PENDING_REVIEW"}
+                ),
+                "SUCCEEDED",
+                max(0, round((time.perf_counter() - started_at) * 1000)),
+            )
             # 做什么：将退款申请订单号回写到工单的可选关联字段。
             # 为什么：早期工单创建时不一定已知订单号，退款申请已确认该订单后应让订单页可直接找到工单。
             # 结果：退款工单可通过 tickets.order_no 查询，历史数据仍由退款表关联查询兼容。
@@ -176,6 +227,21 @@ class RefundService:
                     reason_detail="退款申请等待人工审核",
                     priority="NORMAL",
                 )
+            )
+            # 做什么：完成退款申请创建的审计运行，并只记录申请编号与固定待审核状态。
+            # 为什么：退款理由是用户原文，不能写入审计；人工接手事实应可从安全摘要回放。
+            # 结果：创建成功后 trace 显示 HANDOFF 和 create_refund_request，不泄露退款理由。
+            AuditService(self._session).finish_run(
+                audit_run_id,
+                "HANDOFF",
+                "HANDOFF",
+                "create_refund_request",
+                "退款申请已转人工审核",
+                safe_json_summary(
+                    {"refund_request_id": int(refund_request_id), "status": "PENDING_REVIEW"}
+                ),
+                "PENDING_REVIEW",
+                max(0, round((time.perf_counter() - started_at) * 1000)),
             )
             self._session.execute(
                 insert(ticket_messages).values(
@@ -203,10 +269,30 @@ class RefundService:
         refund_request_id: int,
         request: ReviewRefundRequest,
     ) -> RefundReviewResponse:
+        # 做什么：执行人工审核核心事务，并在可关联工单的业务异常后补记失败审计。
+        # 为什么：审批失败不能留下 RUNNING 记录，也不能把 reviewer_note 或 Token 写入审计。
+        # 结果：成功审核保持原闭环；失败审核仅保存受控错误码，未知申请不产生孤立审计。
+        try:
+            return self._review_refund_request(refund_request_id, request)
+        except AppError as error:
+            with self._session.begin():
+                ticket_id = self._session.execute(
+                    select(refund_requests.c.ticket_id).where(refund_requests.c.id == refund_request_id)
+                ).scalar_one_or_none()
+            if ticket_id is not None:
+                self._record_failed_run(int(ticket_id), "N12_REFUND_REVIEW", error.code)
+            raise
+
+    def _review_refund_request(
+        self,
+        refund_request_id: int,
+        request: ReviewRefundRequest,
+    ) -> RefundReviewResponse:
         # 做什么：在同一事务中执行人工审核、模拟退款或拒绝，并关闭关联工单。
         # 为什么：退款最终状态、审核时间、工单闭环和用户回复不能出现彼此不一致的半成数据。
         # 结果：审核通过最终为 REFUNDED，拒绝最终为 REJECTED，关联工单均以 CLOSED 结束。
         reviewed_at = datetime.now(timezone.utc)
+        started_at = time.perf_counter()
         with self._session.begin():
             refund_request = self._session.execute(
                 select(refund_requests)
@@ -215,6 +301,10 @@ class RefundService:
             ).mappings().one_or_none()
             if refund_request is None:
                 raise AppError("refund_request_not_found", "Refund request not found", 404)
+            audit_run_id = AuditService(self._session).start_run(
+                int(refund_request["ticket_id"]),
+                "N12_REFUND_REVIEW",
+            )
             if refund_request["status"] != "PENDING_REVIEW":
                 raise AppError(
                     "invalid_refund_transition",
@@ -309,6 +399,21 @@ class RefundService:
                 refund_request["ticket_id"],
                 "REFUND_REVIEW",
             )
+            # 做什么：完成通过或拒绝后的人工审核审计记录。
+            # 为什么：审核备注可能含个人信息，审计只能保存审核决定、退款终态和关闭后的工单状态。
+            # 结果：trace 可证明人工已完成审核，但不会暴露 reviewer_note 或审核 Token。
+            AuditService(self._session).finish_run(
+                audit_run_id,
+                "SUCCEEDED",
+                "MANUAL_REVIEW",
+                None,
+                "人工退款审核已完成",
+                safe_json_summary(
+                    {"decision": request.decision, "refund_status": refund_status}
+                ),
+                ticket_status,
+                max(0, round((time.perf_counter() - started_at) * 1000)),
+            )
 
         return RefundReviewResponse(
             id=refund_request_id,
@@ -320,6 +425,31 @@ class RefundService:
             ticket_status=ticket_status,
             assistant_message=assistant_message,
         )
+
+    def _record_failed_run(
+        self,
+        ticket_id: int,
+        flow_type: str,
+        error_code: str,
+    ) -> None:
+        # 做什么：在已回滚的业务事务外补记一条安全的失败审计运行。
+        # 为什么：失败原因必须可回放，但只能保存稳定错误码，不能存异常堆栈或用户输入。
+        # 结果：有效工单获得 FINISHED/FAILED 记录；不存在工单不会违反外键创建孤立记录。
+        with self._session.begin():
+            if self._session.execute(select(tickets.c.id).where(tickets.c.id == ticket_id)).scalar_one_or_none() is None:
+                return
+            audit = AuditService(self._session)
+            run_id = audit.start_run(ticket_id, flow_type)  # type: ignore[arg-type]
+            audit.finish_run(
+                run_id,
+                "FAILED",
+                None,
+                None,
+                None,
+                safe_json_summary({"error_code": error_code}),
+                None,
+                0,
+            )
 
     def get_refund_request(self, refund_request_id: int) -> RefundRequestDetailResponse:
         # 做什么：按退款申请编号读取普通用户可查看的退款进度详情。

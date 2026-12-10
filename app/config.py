@@ -2,7 +2,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import quote_plus
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     llm_api_key: str | None = None
     llm_model: str | None = None
     llm_timeout_seconds: float = 15
+
+    # 做什么：限定只读工具单次同步请求中允许执行的最大次数。
+    # 为什么：短暂故障可恢复，但无限重试会占用请求线程并延迟安全转人工。
+    # 结果：配置缺失时默认三次；超出一到三范围时应用启动立即失败。
+    tool_max_attempts: int = Field(default=3, ge=1, le=3)
 
     # 做什么：保存本地演示审批接口使用的专用审核 Token。
     # 为什么：退款状态只能由人工审批接口推进，普通请求和 Agent 不应具备该权限。

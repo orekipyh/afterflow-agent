@@ -1,13 +1,17 @@
+import hashlib
+import json
 from datetime import datetime, timezone
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_database_session
 from app.errors import AppError
-from app.models import ticket_messages, tickets
+from app.models import idempotency_keys, ticket_messages, tickets
 from app.ticket_status import transition_ticket_status
 from app.workflow import TicketProcessResponse, TicketProcessingWorkflow, build_agent_provider
 from app.config import get_settings
@@ -107,31 +111,96 @@ def format_utc_datetime(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _request_fingerprint(request: CreateTicketRequest) -> str:
+    # 做什么：为规范化后的创建工单请求生成稳定 SHA-256 摘要。
+    # 为什么：同一 Key 重试需比对请求内容，但不能将用户消息复制进幂等记录。
+    # 结果：数据库只保存固定长度摘要，能够区分相同 Key 的合法重试和冲突请求。
+    payload = json.dumps(
+        {"message": request.message.strip(), "order_no": request.order_no},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _normalize_idempotency_key(value: str | None) -> str | None:
+    # 做什么：去除请求头首尾空白并验证幂等 Key 的有效长度。
+    # 为什么：空白 Key 不具备稳定标识意义，超长值也不应绕过数据库字段限制。
+    # 结果：未传头保持 None；非法 Key 返回统一 validation_error 而不写入任何数据。
+    if value is None:
+        return None
+    normalized = value.strip()
+    if not normalized or len(normalized) > 128:
+        raise AppError("validation_error", "Request validation failed", 422)
+    return normalized
+
+
 @router.post("", response_model=CreatedTicketResponse, status_code=status.HTTP_201_CREATED)
 def create_ticket(
     request: CreateTicketRequest,
     session: Session = Depends(get_database_session),
+    response: Response = None,  # type: ignore[assignment]
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> CreatedTicketResponse:
     # 做什么：创建 OPEN 状态工单，并在同一事务中保存第一条 USER 消息。
     # 为什么：工单和首条消息必须同时成功或同时失败，不能留下没有问题内容的孤立工单。
     # 结果：客户端收到可查询的自增工单编号和本次提交的首条消息。
+    normalized_key = _normalize_idempotency_key(idempotency_key)
+    fingerprint = _request_fingerprint(request) if normalized_key else None
     created_at = datetime.now(timezone.utc)
-    with session.begin():
-        ticket_result = session.execute(
-            insert(tickets).values(
-                status="OPEN",
-                order_no=request.order_no,
-                created_at=created_at,
+    try:
+        with session.begin():
+            ticket_result = session.execute(
+                insert(tickets).values(
+                    status="OPEN",
+                    order_no=request.order_no,
+                    created_at=created_at,
+                )
             )
-        )
-        ticket_id = ticket_result.inserted_primary_key[0]
-        session.execute(
-            insert(ticket_messages).values(
-                ticket_id=ticket_id,
-                role="USER",
-                content=request.message,
-                created_at=created_at,
+            ticket_id = ticket_result.inserted_primary_key[0]
+            session.execute(
+                insert(ticket_messages).values(
+                    ticket_id=ticket_id,
+                    role="USER",
+                    content=request.message,
+                    created_at=created_at,
+                )
             )
+            if normalized_key and fingerprint:
+                session.execute(
+                    insert(idempotency_keys).values(
+                        operation="CREATE_TICKET",
+                        idempotency_key=normalized_key,
+                        request_fingerprint=fingerprint,
+                        ticket_id=ticket_id,
+                        created_at=created_at,
+                    )
+                )
+    except IntegrityError:
+        if not normalized_key or not fingerprint:
+            raise
+        existing = session.execute(
+            select(idempotency_keys)
+            .where(idempotency_keys.c.operation == "CREATE_TICKET")
+            .where(idempotency_keys.c.idempotency_key == normalized_key)
+        ).mappings().one()
+        if existing["request_fingerprint"] != fingerprint:
+            raise AppError(
+                "idempotency_key_conflict",
+                "Idempotency key has already been used with a different request",
+                409,
+            )
+        ticket = session.execute(
+            select(tickets).where(tickets.c.id == existing["ticket_id"])
+        ).mappings().one()
+        if response is not None:
+            response.status_code = status.HTTP_200_OK
+        return CreatedTicketResponse(
+            id=ticket["id"],
+            status=ticket["status"],
+            message=request.message,
+            created_at=format_utc_datetime(ticket["created_at"]),
         )
 
     return CreatedTicketResponse(
@@ -213,7 +282,12 @@ def process_ticket(
     # 做什么：启动已有工单最新 USER 消息的低风险自动处置 LangGraph 工作流。
     # 为什么：路由不能自行分诊、调用 Agent、执行工具或更新工单状态，避免绕开安全边界。
     # 结果：低风险只读咨询得到已保存回复和 RESOLVED；风险或缺字段按 N09 规则安全结束。
-    return TicketProcessingWorkflow(session, build_agent_provider(get_settings())).run(ticket_id)
+    settings = get_settings()
+    return TicketProcessingWorkflow(
+        session,
+        build_agent_provider(settings),
+        tool_max_attempts=settings.tool_max_attempts,
+    ).run(ticket_id)
 
 
 @router.get("/{ticket_id}", response_model=TicketDetailResponse)

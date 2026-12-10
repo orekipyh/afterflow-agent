@@ -385,11 +385,18 @@ class ToolGateway:
     结果：所有 Agent 工具调用都经过同一权限与类型约束边界。
     """
 
-    def __init__(self, session: Session) -> None:
+    def __init__(
+        self,
+        session: Session,
+        max_attempts: int = 3,
+        retry_wait: Callable[[int], None] | None = None,
+    ) -> None:
         # 做什么：保存调用请求的数据库会话，供已登记只读工具复用。
         # 为什么：Gateway 需要协调服务调用，但不能自行建立数据库连接或让 Agent 接触会话。
         # 结果：工具执行沿用请求生命周期的 Session，Agent 本身没有数据库权限。
         self._session = session
+        self._max_attempts = max_attempts
+        self._retry_wait = retry_wait or (lambda _attempt: None)
 
     def execute(self, decision: ToolCallDecision) -> dict[str, Any] | list[dict[str, Any]]:
         # 做什么：验证工具白名单和严格参数模型后，执行已登记工具。
@@ -402,7 +409,54 @@ class ToolGateway:
             arguments = definition.arguments_model.model_validate(decision.arguments)
         except ValidationError as error:
             raise AppError("invalid_tool_arguments", "Invalid tool arguments", 422) from error
-        return definition.executor(self._session, arguments)
+        return self.execute_with_attempts(decision).result
+
+    def execute_with_attempts(self, decision: ToolCallDecision) -> "ToolExecutionResult":
+        # 做什么：在 Gateway 边界对允许的只读工具执行有限且可注入等待策略的重试。
+        # 为什么：重试不能散落在路由或业务服务，写操作工具更绝不能因短暂错误重复执行。
+        # 结果：只读工具最多执行三次；耗尽可恢复失败时抛出带尝试次数的受控异常。
+        definition = TOOL_REGISTRY.get(decision.tool_name)
+        if definition is None or not definition.enabled:
+            raise AppError("tool_not_allowed", "Tool is not allowed", 400)
+        try:
+            arguments = definition.arguments_model.model_validate(decision.arguments)
+        except ValidationError as error:
+            raise AppError("invalid_tool_arguments", "Invalid tool arguments", 422) from error
+
+        retryable = decision.tool_name in {"get_order", "get_logistics", "search_policy"}
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                return ToolExecutionResult(definition.executor(self._session, arguments), attempt)
+            except AppError as error:
+                if not retryable or error.code not in {"tool_execution_failed", "tool_timeout"}:
+                    raise
+                if attempt == self._max_attempts:
+                    raise ToolExecutionFailure(decision.tool_name, attempt, error.code) from error
+                self._retry_wait(attempt)
+            except (TimeoutError, ConnectionError, OSError) as error:
+                if not retryable:
+                    raise AppError("tool_execution_failed", "Tool execution failed", 502) from error
+                if attempt == self._max_attempts:
+                    raise ToolExecutionFailure(decision.tool_name, attempt, "tool_execution_failed") from error
+                self._retry_wait(attempt)
+        raise AssertionError("retry loop must return or raise")
+
+
+class ToolExecutionResult:
+    """保存受限工具的真实结果与为获得结果所执行的总次数。"""
+
+    def __init__(self, result: dict[str, Any] | list[dict[str, Any]], attempt_count: int) -> None:
+        self.result = result
+        self.attempt_count = attempt_count
+
+
+class ToolExecutionFailure(AppError):
+    """表示只读工具已经耗尽可恢复重试次数。"""
+
+    def __init__(self, tool_name: str, attempt_count: int, error_code: str) -> None:
+        super().__init__(error_code, "Tool execution failed", 502)
+        self.tool_name = tool_name
+        self.attempt_count = attempt_count
 
 
 class AgentService:

@@ -43,6 +43,21 @@ tickets = Table(
     Column("order_no", String(12), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
 )
+
+# 做什么：声明创建工单请求的数据库幂等记录。
+# 为什么：网络重试和并发重复点击必须由数据库唯一约束保证不会生成重复工单。
+# 结果：同一操作与幂等 Key 只能关联一张工单，并可比对请求摘要发现冲突使用。
+idempotency_keys = Table(
+    "idempotency_keys",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("operation", String(32), nullable=False),
+    Column("idempotency_key", String(128), nullable=False),
+    Column("request_fingerprint", String(64), nullable=False),
+    Column("ticket_id", Integer, ForeignKey("tickets.id"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("operation", "idempotency_key", name="uq_idempotency_operation_key"),
+)
 ticket_messages = Table(
     "ticket_messages",
     metadata,
@@ -120,4 +135,52 @@ refund_requests = Table(
         name="ck_refund_requests_status",
     ),
     UniqueConstraint("active_ticket_id", name="uq_refund_requests_active_ticket_id"),
+)
+
+# 做什么：声明工单自动处理和退款闭环的安全审计运行记录。
+# 为什么：工单状态无法说明处理过程，需要独立保存流程、决策摘要、结果和耗时证据。
+# 结果：AuditService 可按工单回放已发生的受控流程，不保存原始敏感业务内容。
+agent_runs = Table(
+    "agent_runs",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("ticket_id", Integer, ForeignKey("tickets.id"), nullable=False),
+    Column("flow_type", String(32), nullable=False),
+    Column("status", String(16), nullable=False),
+    Column("decision_action", String(32), nullable=True),
+    Column("decision_tool_name", String(64), nullable=True),
+    Column("decision_summary", String(1000), nullable=True),
+    Column("result_summary", String(1000), nullable=True),
+    Column("final_ticket_status", String(32), nullable=True),
+    Column("duration_ms", Integer, nullable=True),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True), nullable=True),
+    CheckConstraint(
+        "flow_type IN ('N11_AUTO_PROCESS', 'N12_REFUND_CREATE', 'N12_REFUND_REVIEW')",
+        name="ck_agent_runs_flow_type",
+    ),
+    CheckConstraint(
+        "status IN ('RUNNING', 'SUCCEEDED', 'HANDOFF', 'FAILED')",
+        name="ck_agent_runs_status",
+    ),
+)
+
+# 做什么：声明每次受限工具调用的独立审计证据。
+# 为什么：运行级摘要无法表达实际调用工具及其受控输入输出，需保留最小可解释记录。
+# 结果：每个 agent_run 可按时间关联多个不含敏感原文的工具调用结果。
+tool_calls = Table(
+    "tool_calls",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("agent_run_id", Integer, ForeignKey("agent_runs.id"), nullable=False),
+    Column("tool_name", String(64), nullable=False),
+    Column("arguments_summary", String(1000), nullable=False),
+    Column("result_summary", String(1000), nullable=True),
+    Column("status", String(16), nullable=False),
+    Column("duration_ms", Integer, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "status IN ('SUCCEEDED', 'FAILED')",
+        name="ck_tool_calls_status",
+    ),
 )

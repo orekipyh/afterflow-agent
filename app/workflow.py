@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 from typing import Any, TypedDict
 
@@ -12,14 +13,16 @@ from app.agent import (
     FinalDecision,
     LLMAgent,
     ToolCallDecision,
+    ToolExecutionFailure,
     ToolGateway,
     parse_agent_decision,
 )
+from app.audit import AuditService, safe_json_summary
 from app.config import Settings
 from app.errors import AppError
 from app.models import ticket_messages, tickets
 from app.ticket_status import transition_ticket_status
-from app.triage import HandoffRequest, HandoffService, TriageDecision, TriageService
+from app.triage import HandoffCreate, HandoffRequest, HandoffService, TriageDecision, TriageService
 
 _N11_READ_ONLY_TOOL_NAMES = {"get_order", "get_logistics", "search_policy"}
 
@@ -37,6 +40,7 @@ class TicketWorkflowState(TypedDict, total=False):
     """声明 LangGraph 节点之间传递的最小工作流状态。"""
 
     ticket_id: int
+    audit_run_id: int
     ticket_status: str
     user_message: str
     triage_decision: TriageDecision
@@ -129,6 +133,7 @@ class TicketProcessingWorkflow:
         agent: AgentDecisionProvider,
         triage_service: TriageService | None = None,
         reply_composer: ReplyComposer | None = None,
+        tool_max_attempts: int = 3,
     ) -> None:
         # 做什么：保存请求会话和可替换的分诊、决策及回复组件，并构建工作流图。
         # 为什么：节点只协调各自职责，数据库、Agent 与固定话术逻辑不能相互混杂。
@@ -137,19 +142,240 @@ class TicketProcessingWorkflow:
         self._agent = agent
         self._triage_service = triage_service or TriageService()
         self._reply_composer = reply_composer or ReplyComposer()
+        self._tool_max_attempts = tool_max_attempts
         self._graph = self._build_graph()
 
     def run(self, ticket_id: int) -> TicketProcessResponse:
         # 做什么：从指定工单编号启动完整的 LangGraph 自动处置流程。
         # 为什么：HTTP 路由不应自行读取工单、判断风险、调用工具或写入处理结果。
         # 结果：流程结束后返回与数据库持久化状态一致的处理摘要。
-        state = self._graph.invoke({"ticket_id": ticket_id})
+        started_at = time.perf_counter()
+        with self._session.begin():
+            ticket = self._session.execute(
+                select(tickets.c.id).where(tickets.c.id == ticket_id)
+            ).scalar_one_or_none()
+            if ticket is None:
+                raise AppError("not_found", "Resource not found", 404)
+            audit_run_id = AuditService(self._session).start_run(ticket_id, "N11_AUTO_PROCESS")
+        try:
+            state = self._graph.invoke({"ticket_id": ticket_id, "audit_run_id": audit_run_id})
+        except AppError as error:
+            # 做什么：在模型、Schema、Gateway 或工具失败后完成审计运行记录。
+            # 为什么：处理失败仍需可回放，但不能保存异常堆栈、Token 或上游原始响应。
+            # 结果：工单保持既有失败状态行为，审计仅包含受控业务错误码。
+            if self._is_automation_failure(error):
+                return self._degrade_to_handoff(ticket_id, audit_run_id, error, started_at)
+            with self._session.begin():
+                AuditService(self._session).finish_run(
+                    audit_run_id,
+                    "FAILED",
+                    None,
+                    None,
+                    None,
+                    safe_json_summary({"error_code": error.code}),
+                    None,
+                    self._duration_ms(started_at),
+                )
+            raise
+        with self._session.begin():
+            self._finish_successful_audit_run(audit_run_id, state, started_at)
         return TicketProcessResponse(
             ticket_id=ticket_id,
             status=state["ticket_status"],
             decision=state.get("agent_decision"),
             assistant_message=state.get("assistant_message"),
         )
+
+    @staticmethod
+    def _is_automation_failure(error: AppError) -> bool:
+        # 做什么：识别模型失败或已耗尽只读工具重试的可安全降级错误。
+        # 为什么：订单不存在、参数非法和未授权工具是用户或协议错误，不能伪装成人工自动降级。
+        # 结果：只有无法可靠继续自动处理的系统类失败才进入 PENDING_REVIEW。
+        return isinstance(error, ToolExecutionFailure) or error.code in {
+            "llm_timeout",
+            "llm_request_failed",
+            "invalid_agent_decision",
+        }
+
+    def _degrade_to_handoff(
+        self,
+        ticket_id: int,
+        audit_run_id: int,
+        error: AppError,
+        started_at: float,
+    ) -> TicketProcessResponse:
+        # 做什么：在一笔事务中转人工、创建或复用待办、保存固定提示并完成 HANDOFF 审计。
+        # 为什么：自动化失败不能留下 PROCESSING 半成状态，工单状态、待办、消息和审计必须同成同败。
+        # 结果：工单进入 PENDING_REVIEW，用户得到固定提示，审计仅保存安全错误码与阶段信息。
+        assistant_message = "当前无法自动完成处理，已转交人工客服，请稍后查看处理进度。"
+        with self._session.begin():
+            ticket = self._session.execute(
+                select(tickets).where(tickets.c.id == ticket_id).with_for_update()
+            ).mappings().one()
+            if ticket["status"] == "PROCESSING":
+                ticket_status = transition_ticket_status(
+                    self._session, ticket_id, "PROCESSING", "PENDING_REVIEW"
+                )
+                HandoffService(self._session).create_or_reuse_handoff(
+                    HandoffCreate(
+                        ticket_id=ticket_id,
+                        reason_code="AUTOMATION_FAILED",
+                        reason_detail=self._automation_reason_detail(error),
+                        priority="NORMAL",
+                    )
+                )
+                self._session.execute(
+                    insert(ticket_messages).values(
+                        ticket_id=ticket_id,
+                        role="ASSISTANT",
+                        content=assistant_message,
+                        created_at=datetime.now(timezone.utc),
+                    )
+                )
+            else:
+                ticket_status = ticket["status"]
+            result_summary: dict[str, object] = {
+                "failure_stage": "TOOL" if isinstance(error, ToolExecutionFailure) else "MODEL",
+                "error_code": error.code,
+            }
+            if isinstance(error, ToolExecutionFailure):
+                result_summary.update(
+                    {"tool_name": error.tool_name, "attempt_count": error.attempt_count}
+                )
+            AuditService(self._session).finish_run(
+                audit_run_id,
+                "HANDOFF",
+                None,
+                error.tool_name if isinstance(error, ToolExecutionFailure) else None,
+                "自动化处理失败，已转人工",
+                safe_json_summary(result_summary),
+                ticket_status,
+                self._duration_ms(started_at),
+            )
+        return TicketProcessResponse(
+            ticket_id=ticket_id,
+            status=ticket_status,
+            decision=None,
+            assistant_message=assistant_message,
+        )
+
+    @staticmethod
+    def _automation_reason_detail(error: AppError) -> str:
+        # 做什么：将自动化失败映射为可读但不含异常原文的固定人工待办说明。
+        # 为什么：原始错误可能包含地址、Token 或上游返回内容，不能写入 handoffs 或审计。
+        # 结果：人工只看到模型或具体只读工具暂时不可用的安全原因。
+        if isinstance(error, ToolExecutionFailure):
+            return f"{error.tool_name} 查询连续失败，需人工处理"
+        return "模型服务暂时不可用，需人工处理"
+
+    def _finish_successful_audit_run(
+        self,
+        audit_run_id: int,
+        state: TicketWorkflowState,
+        started_at: float,
+    ) -> None:
+        # 做什么：根据已完成的分诊或 Agent 决策写入 N11 的安全终态审计摘要。
+        # 为什么：不同路径的业务结果不同，但都必须在单条运行记录中有可解释且不含原文的结论。
+        # 结果：成功、追问和转人工分别获得 SUCCEEDED 或 HANDOFF 状态及最终工单状态。
+        triage = state["triage_decision"]
+        if triage.action == "HANDOFF":
+            AuditService(self._session).finish_run(
+                audit_run_id,
+                "HANDOFF",
+                "HANDOFF",
+                None,
+                "投诉风险，已转人工",
+                "已创建或复用人工待办",
+                state["ticket_status"],
+                self._duration_ms(started_at),
+            )
+            return
+        if triage.action == "ASK_CLARIFICATION":
+            AuditService(self._session).finish_run(
+                audit_run_id,
+                "SUCCEEDED",
+                None,
+                None,
+                "缺少订单号",
+                "已发送补充提示",
+                state["ticket_status"],
+                self._duration_ms(started_at),
+            )
+            return
+        decision = state["agent_decision"]
+        if isinstance(decision, ToolCallDecision):
+            decision_action = "TOOL_CALL"
+            decision_tool_name = decision.tool_name
+            decision_summary = f"已选择 {decision.tool_name} 工具"
+            result_summary = self._run_result_summary(decision.tool_name, state.get("tool_result"))
+        else:
+            decision_action = "FINAL"
+            decision_tool_name = None
+            decision_summary = "Agent 返回固定说明"
+            result_summary = "已保存固定助手回复"
+        AuditService(self._session).finish_run(
+            audit_run_id,
+            "SUCCEEDED",
+            decision_action,
+            decision_tool_name,
+            decision_summary,
+            result_summary,
+            state["ticket_status"],
+            self._duration_ms(started_at),
+        )
+
+    @staticmethod
+    def _duration_ms(started_at: float) -> int:
+        # 做什么：将本次流程的单调时钟耗时转换为整数毫秒。
+        # 为什么：审计耗时不应依赖系统时间变化，且数据库字段要求整数毫秒。
+        # 结果：每条完成的运行和工具调用都有非负、可比较的 duration_ms。
+        return max(0, round((time.perf_counter() - started_at) * 1000))
+
+    @staticmethod
+    def _tool_arguments_summary(decision: ToolCallDecision) -> str:
+        # 做什么：为允许的只读工具选择可保存的最小参数摘要。
+        # 为什么：政策查询原文可能包含隐私，审计仅能记录是否提供和文本长度。
+        # 结果：订单类工具只记录订单号；政策工具不保存用户原始查询。
+        if decision.tool_name in {"get_order", "get_logistics"}:
+            return safe_json_summary({"order_no": str(decision.arguments["order_no"])})
+        return safe_json_summary(
+            {
+                "query_provided": True,
+                "query_length": len(str(decision.arguments["query"])),
+            }
+        )
+
+    @staticmethod
+    def _tool_result_summary(tool_name: str, result: dict[str, Any] | list[dict[str, Any]]) -> str:
+        # 做什么：将 Gateway 返回的业务结果压缩为允许保存的最小审计摘要。
+        # 为什么：完整订单对象含脱敏地址等无关字段，政策结果也不能保存完整原文片段。
+        # 结果：审计只保留订单号、最新物流状态或命中政策编号等可解释证据。
+        if tool_name == "get_logistics" and isinstance(result, dict):
+            latest = result.get("latest_event", {})
+            return safe_json_summary(
+                {"order_no": result.get("order_no"), "latest_status": latest.get("status")}
+            )
+        if tool_name == "get_order" and isinstance(result, dict):
+            return safe_json_summary(
+                {"order_no": result.get("order_no"), "order_status": result.get("order_status")}
+            )
+        if tool_name == "search_policy" and isinstance(result, list):
+            return safe_json_summary(
+                {"matched_policy_ids": [item.get("policy_id") for item in result]}
+            )
+        return safe_json_summary({"result": "available"})
+
+    def _run_result_summary(
+        self,
+        tool_name: str,
+        result: dict[str, Any] | list[dict[str, Any]] | None,
+    ) -> str:
+        # 做什么：为已成功的 N11 运行生成与工具证据一致的安全结果摘要。
+        # 为什么：运行记录不能复制助手消息或完整工具结果，避免间接保存用户和订单敏感内容。
+        # 结果：客服能理解处理结果，审计仍只保存字段白名单中的最小信息。
+        if result is None:
+            return "已保存固定助手回复"
+        return self._tool_result_summary(tool_name, result)
 
     def _build_graph(self):
         # 做什么：登记 N11 的加载、分诊、工具和持久化节点以及它们的条件分支。
@@ -293,8 +519,45 @@ class TicketProcessingWorkflow:
         # 结果：退款创建等写工具即使已登记，也会在执行前被拒绝且不会使用模型提供的 ticket_id。
         if decision.tool_name not in _N11_READ_ONLY_TOOL_NAMES:
             raise AppError("tool_not_allowed", "Tool is not allowed", 400)
-        with self._session.begin():
-            tool_result = ToolGateway(self._session).execute(decision)
+        tool_started_at = time.perf_counter()
+        try:
+            with self._session.begin():
+                execution = ToolGateway(
+                    self._session,
+                    max_attempts=self._tool_max_attempts,
+                ).execute_with_attempts(decision)
+                tool_result = execution.result
+                AuditService(self._session).record_tool_call(
+                    state["audit_run_id"],
+                    decision.tool_name,
+                    self._tool_arguments_summary(decision),
+                    self._tool_result_summary(decision.tool_name, tool_result),
+                    "SUCCEEDED",
+                    self._duration_ms(tool_started_at),
+                )
+        except AppError as error:
+            # 做什么：记录已获 Gateway 执行机会但失败的工具调用。
+            # 为什么：失败证据要可回放，但只能保留受控错误码，不能保存上游异常原文。
+            # 结果：工具调用表存在 FAILED 行，工作流继续抛出原业务错误并保留既有状态。
+            with self._session.begin():
+                AuditService(self._session).record_tool_call(
+                    state["audit_run_id"],
+                    decision.tool_name,
+                    self._tool_arguments_summary(decision),
+                    safe_json_summary(
+                        {
+                            "error_code": error.code,
+                            **(
+                                {"attempt_count": error.attempt_count}
+                                if isinstance(error, ToolExecutionFailure)
+                                else {}
+                            ),
+                        }
+                    ),
+                    "FAILED",
+                    self._duration_ms(tool_started_at),
+                )
+            raise
         return {"tool_result": tool_result}
 
     def _compose_reply(self, state: TicketWorkflowState) -> dict[str, Any]:
